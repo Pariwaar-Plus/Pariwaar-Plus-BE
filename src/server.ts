@@ -13,7 +13,7 @@ const app = express();
 app.use(
   cors({
     origin: [
-      "http://localhost:3001",
+      "http://localhost:3000",
       "https://pariwar-plus.netlify.app",
       process.env.CLIENT_APP_URL!,
     ], // Your Next.js URL
