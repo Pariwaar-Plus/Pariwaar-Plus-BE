@@ -226,6 +226,13 @@ function generateNextVisit(
   schedule: CareAssignmentSchedule,
   now: Date,
 ): Date | null {
+  if (schedule.frequency === "ON_DEMAND") {
+    if (schedule.endDate && schedule.startDate > schedule.endDate) {
+      return null;
+    }
+    return schedule.startDate;
+  }
+
   let cursor = new Date(schedule.startDate);
 
   // Advance until the occurrence is today or in the future
