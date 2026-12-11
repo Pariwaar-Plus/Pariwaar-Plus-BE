@@ -2,6 +2,7 @@ import {
   AssignmentFrequency,
   CareAssignment,
   CareAssignmentSchedule,
+  Prisma,
   Role,
   User,
   VisitLog,
@@ -12,7 +13,162 @@ import {
   UpdateCareAssignmentDTO,
 } from "./types/care_assignment.dto";
 import { NotFoundError } from "../../../lib/error/NotfoundError";
+import { AppError } from "../../../lib/error/error";
 import { getCareAgentByUserId } from "../care_agent/care_agent.service";
+
+type ScheduleInterval = Pick<
+  CareAssignmentSchedule,
+  "startDate" | "endDate" | "startTime" | "endTime" | "frequency"
+>;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const GREGORIAN_CYCLE_DAYS = 146097;
+
+const dateOnly = (date: Date) =>
+  new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+  );
+
+const nextDateOnly = (date: Date) => {
+  const next = dateOnly(date);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next;
+};
+
+const nextOccurrenceDate = (date: Date, frequency: AssignmentFrequency) => {
+  const next = dateOnly(date);
+  switch (frequency) {
+    case "DAILY":
+      next.setUTCDate(next.getUTCDate() + 1);
+      break;
+    case "WEEKLY":
+      next.setUTCDate(next.getUTCDate() + 7);
+      break;
+    case "BIWEEKLY":
+      next.setUTCDate(next.getUTCDate() + 14);
+      break;
+    case "MONTHLY":
+      next.setUTCMonth(next.getUTCMonth() + 1);
+      break;
+    case "ON_DEMAND":
+      return null;
+  }
+  return next;
+};
+
+const firstOccurrenceOnOrAfter = (schedule: ScheduleInterval, date: Date) => {
+  let occurrence = dateOnly(schedule.startDate);
+  const target = dateOnly(date);
+
+  if (schedule.frequency === "ON_DEMAND") {
+    return occurrence >= target ? occurrence : null;
+  }
+
+  while (occurrence < target) {
+    occurrence = nextOccurrenceDate(occurrence, schedule.frequency)!;
+  }
+  return occurrence;
+};
+
+const schedulesShareOccurrenceDate = (
+  first: ScheduleInterval,
+  second: ScheduleInterval,
+) => {
+  const overlapStart = new Date(
+    Math.max(
+      dateOnly(first.startDate).getTime(),
+      dateOnly(second.startDate).getTime(),
+    ),
+  );
+  const rangeEnds = [first.endDate, second.endDate]
+    .filter((date): date is Date => date !== null)
+    .map(dateOnly);
+  const searchEnd = new Date(
+    overlapStart.getTime() + GREGORIAN_CYCLE_DAYS * DAY_MS,
+  );
+  const overlapEnd = new Date(
+    Math.min(searchEnd.getTime(), ...rangeEnds.map((date) => date.getTime())),
+  );
+
+  if (overlapStart > overlapEnd) {
+    return false;
+  }
+
+  let firstOccurrence = firstOccurrenceOnOrAfter(first, overlapStart);
+  let secondOccurrence = firstOccurrenceOnOrAfter(second, overlapStart);
+
+  while (
+    firstOccurrence &&
+    secondOccurrence &&
+    firstOccurrence <= overlapEnd &&
+    secondOccurrence <= overlapEnd
+  ) {
+    if (firstOccurrence.getTime() === secondOccurrence.getTime()) {
+      return true;
+    } else if (firstOccurrence < secondOccurrence) {
+      firstOccurrence = nextOccurrenceDate(firstOccurrence, first.frequency);
+    } else {
+      secondOccurrence = nextOccurrenceDate(secondOccurrence, second.frequency);
+    }
+  }
+
+  return false;
+};
+
+const schedulesOverlap = (first: ScheduleInterval, second: ScheduleInterval) =>
+  !!first.startTime &&
+  !!first.endTime &&
+  !!second.startTime &&
+  !!second.endTime &&
+  first.startTime < second.endTime &&
+  first.endTime > second.startTime &&
+  schedulesShareOccurrenceDate(first, second);
+
+const assertNoScheduleOverlap = async (
+  tx: Prisma.TransactionClient,
+  careAgentId: string,
+  candidate: ScheduleInterval,
+  excludeAssignmentId?: string,
+  rejectUnscheduledLegacy: boolean = false,
+) => {
+  const schedules = await tx.careAssignmentSchedule.findMany({
+    where: {
+      ...(excludeAssignmentId && {
+        assignmentId: { not: excludeAssignmentId },
+      }),
+      deletedAt: null,
+      assignment: { careAgentId, status: "ACTIVE", deletedAt: null },
+    },
+    select: {
+      startDate: true,
+      endDate: true,
+      startTime: true,
+      endTime: true,
+      frequency: true,
+    },
+  });
+
+  if (schedules.some((schedule) => schedulesOverlap(candidate, schedule))) {
+    throw new AppError(
+      "This care agent already has an appointment during that time.",
+      409,
+    );
+  }
+
+  if (
+    rejectUnscheduledLegacy &&
+    schedules.some(
+      (schedule) =>
+        (!schedule.startTime || !schedule.endTime) &&
+        schedulesShareOccurrenceDate(candidate, schedule),
+    )
+  ) {
+    throw new AppError(
+      "Add times to the care agent's existing overlapping assignment before scheduling another appointment.",
+      409,
+    );
+  }
+};
 
 export const createCareAssignment = async (data: CreateCareAssignmentDTO) => {
   const {
@@ -21,6 +177,8 @@ export const createCareAssignment = async (data: CreateCareAssignmentDTO) => {
     frequency,
     startDate: newStartDate,
     endDate: newEndDate,
+    startTime,
+    endTime,
     notes,
   } = data;
 
@@ -39,23 +197,19 @@ export const createCareAssignment = async (data: CreateCareAssignmentDTO) => {
   }
 
   return prisma.$transaction(async (tx) => {
-    const overlap = await tx.careAssignmentSchedule.findFirst({
-      where: {
-        assignment: {
-          careAgentId,
-          careReceiverId,
-          status: "ACTIVE",
-        },
-        startDate: { lte: newEndDate },
-        endDate: { gte: newStartDate },
+    await assertNoScheduleOverlap(
+      tx,
+      careAgentId,
+      {
+        startDate: newStartDate,
+        endDate: newEndDate ?? null,
+        startTime,
+        endTime,
+        frequency,
       },
-    });
-
-    if (overlap) {
-      throw new Error(
-        "An assignment already exists for this agent and receiver in the selected date range.",
-      );
-    }
+      undefined,
+      true,
+    );
 
     const existingAssignment = await tx.careAssignment.findUnique({
       where: {
@@ -89,6 +243,8 @@ export const createCareAssignment = async (data: CreateCareAssignmentDTO) => {
         assignmentId: assignment.id,
         startDate: newStartDate,
         endDate: newEndDate,
+        startTime,
+        endTime,
         frequency,
       },
     });
@@ -163,23 +319,23 @@ export const createCareAssignment = async (data: CreateCareAssignmentDTO) => {
 // }
 
 function getNextDate(date: Date, frequency: AssignmentFrequency) {
-  const d = new Date(date);
+  const d = dateOnly(date);
 
   switch (frequency) {
     case "DAILY":
-      d.setDate(d.getDate() + 1);
+      d.setUTCDate(d.getUTCDate() + 1);
       break;
 
     case "WEEKLY":
-      d.setDate(d.getDate() + 7);
+      d.setUTCDate(d.getUTCDate() + 7);
       break;
 
     case "BIWEEKLY":
-      d.setDate(d.getDate() + 14);
+      d.setUTCDate(d.getUTCDate() + 14);
       break;
 
     case "MONTHLY":
-      d.setMonth(d.getMonth() + 1);
+      d.setUTCMonth(d.getUTCMonth() + 1);
       break;
   }
 
@@ -233,10 +389,11 @@ function generateNextVisit(
     return schedule.startDate;
   }
 
-  let cursor = new Date(schedule.startDate);
+  let cursor = dateOnly(schedule.startDate);
+  const today = dateOnly(now);
 
   // Advance until the occurrence is today or in the future
-  while (cursor < now) {
+  while (cursor < today) {
     cursor = getNextDate(cursor, schedule.frequency);
   }
 
@@ -292,7 +449,7 @@ export const getAssignmentByCareReceiver = async (
         in: assignments.map((a) => a.id),
       },
       deletedAt: null,
-      OR: [{ endDate: null }, { endDate: { gte: now } }],
+      OR: [{ endDate: null }, { endDate: { gte: dateOnly(now) } }],
     },
   });
   const scheduleMap = new Map(schedules.map((s) => [s.assignmentId, s]));
@@ -353,6 +510,8 @@ export const getAssignmentByCareReceiver = async (
         recentVisits: visitMap.get(assignment.id) ?? [],
         startDate: schedule?.startDate,
         endDate: schedule?.endDate,
+        startTime: schedule?.startTime,
+        endTime: schedule?.endTime,
       },
     };
   });
@@ -366,7 +525,7 @@ export const updateCareAssignment = async (
 ) => {
   const existing = await prisma.careAssignment.findUnique({
     where: { id: assignmentId },
-    select: { id: true, deletedAt: true },
+    select: { id: true, careAgentId: true, deletedAt: true },
   });
 
   if (!existing || existing.deletedAt) {
@@ -380,12 +539,47 @@ export const updateCareAssignment = async (
       where: {
         assignmentId,
         deletedAt: null,
-        OR: [{ endDate: null }, { endDate: { gte: new Date() } }],
+        OR: [{ endDate: null }, { endDate: { gte: dateOnly(new Date()) } }],
       },
     });
 
     if (!schedule) {
       throw new NotFoundError("Active schedule not found");
+    }
+
+    const targetSchedule: ScheduleInterval = {
+      startDate: data.startDate ?? schedule.startDate,
+      endDate: data.endDate === undefined ? schedule.endDate : data.endDate,
+      startTime: data.startTime ?? schedule.startTime,
+      endTime: data.endTime ?? schedule.endTime,
+      frequency: data.frequency ?? schedule.frequency,
+    };
+    const scheduleChanged =
+      data.frequency !== undefined ||
+      data.startDate !== undefined ||
+      data.endDate !== undefined ||
+      data.startTime !== undefined ||
+      data.endTime !== undefined;
+
+    if (scheduleChanged) {
+      if (!targetSchedule.startTime || !targetSchedule.endTime) {
+        throw new AppError(
+          "Appointment start and end times are required.",
+          400,
+        );
+      }
+      if (targetSchedule.endTime <= targetSchedule.startTime) {
+        throw new AppError(
+          "Appointment end time must be after its start time.",
+          400,
+        );
+      }
+      await assertNoScheduleOverlap(
+        tx,
+        existing.careAgentId,
+        targetSchedule,
+        assignmentId,
+      );
     }
 
     // frequency changed
@@ -402,8 +596,10 @@ export const updateCareAssignment = async (
       resultSchedule = await tx.careAssignmentSchedule.create({
         data: {
           assignmentId,
-          startDate: data.startDate ?? new Date(),
-          endDate: data.endDate ? new Date(data.endDate) : null,
+          startDate: targetSchedule.startDate,
+          endDate: targetSchedule.endDate,
+          startTime: targetSchedule.startTime,
+          endTime: targetSchedule.endTime,
           frequency: data.frequency,
         },
       });
@@ -421,28 +617,41 @@ export const updateCareAssignment = async (
       });
     }
 
-    // only end date changed
-    else if (data.endDate !== undefined) {
+    // schedule dates or times changed
+    else if (scheduleChanged) {
       resultSchedule = await tx.careAssignmentSchedule.update({
         where: {
           id: schedule.id,
         },
         data: {
-          endDate: new Date(data.endDate),
+          ...(data.startDate !== undefined && {
+            startDate: data.startDate,
+          }),
+          ...(data.endDate !== undefined && {
+            endDate: data.endDate,
+          }),
+          ...(data.startTime !== undefined && {
+            startTime: data.startTime,
+          }),
+          ...(data.endTime !== undefined && {
+            endTime: data.endTime,
+          }),
         },
       });
 
-      await tx.visitLog.updateMany({
-        where: {
-          assignmentId,
-          scheduledAt: {
-            gt: new Date(data.endDate),
+      if (data.endDate !== undefined) {
+        await tx.visitLog.updateMany({
+          where: {
+            assignmentId,
+            scheduledAt: {
+              gte: nextDateOnly(data.endDate),
+            },
           },
-        },
-        data: {
-          deletedAt: new Date(),
-        },
-      });
+          data: {
+            deletedAt: new Date(),
+          },
+        });
+      }
     }
 
     // assignment fields
