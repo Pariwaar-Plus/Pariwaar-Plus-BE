@@ -171,12 +171,57 @@ export const registerCareAgent = async (
         e instanceof Prisma.PrismaClientKnownRequestError &&
         e.code === "P2002"
       ) {
-        // Retry employeeId generation
-        if (attempt < MAX_RETRIES) {
-          continue;
+        const metadata = e.meta as Record<string, any> | undefined;
+        const adapterConstraint =
+          metadata?.driverAdapterError?.cause?.constraint ??
+          metadata?.constraint;
+        const target =
+          metadata?.target ??
+          adapterConstraint?.fields ??
+          adapterConstraint?.index;
+        const fields = Array.isArray(target)
+          ? target.map(String)
+          : typeof target === "string"
+            ? [target]
+            : [];
+        console.error("Care agent unique constraint violation:", {
+          message: e.message,
+          meta: metadata,
+        });
+        const employeeIdConflict = fields.some((field) =>
+          field.toLowerCase().includes("employeeid"),
+        );
+
+        if (employeeIdConflict) {
+          if (attempt < MAX_RETRIES) {
+            continue;
+          }
+
+          throw new Error(
+            "Failed to generate unique employee ID. Please retry.",
+          );
         }
 
-        throw new Error("Failed to generate unique employee ID. Please retry.");
+        const knownFields = [
+          "employeeId",
+          "email",
+          "phone",
+          "citizenshipNo",
+          "userId",
+        ];
+        const conflictingFields = fields
+          .map(
+            (field) =>
+              knownFields.find((knownField) =>
+                field.toLowerCase().includes(knownField.toLowerCase()),
+              ) ?? field,
+          )
+          .join(", ");
+        throw new Error(
+          conflictingFields
+            ? `A care agent with the same ${conflictingFields} already exists.`
+            : "A care agent with a conflicting unique value already exists. Check email, phone, citizenship number, and employee ID.",
+        );
       }
 
       console.error("Register Care Agent Error:", e);

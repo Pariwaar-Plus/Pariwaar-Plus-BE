@@ -554,6 +554,16 @@ export const updateCareAssignment = async (
       endTime: data.endTime ?? schedule.endTime,
       frequency: data.frequency ?? schedule.frequency,
     };
+    if (
+      targetSchedule.endDate &&
+      dateOnly(targetSchedule.endDate) < dateOnly(targetSchedule.startDate)
+    ) {
+      throw new AppError(
+        "Assignment end date must be on or after its start date.",
+        400,
+      );
+    }
+
     const scheduleChanged =
       data.frequency !== undefined ||
       data.startDate !== undefined ||
