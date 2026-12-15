@@ -217,6 +217,9 @@ model CareAssignmentSchedule {
   assignment   CareAssignment @relation(fields: [assignmentId], references: [id])
   startDate DateTime
   endDate DateTime?
+  startTime String?
+  endTime String?
+  appointmentEndAt DateTime?
   frequency AssignmentFrequency
   
   // ── Meta ──
@@ -251,6 +254,7 @@ model VisitLog {
 
   // ── Visit Timing ──
   scheduledAt  DateTime
+  scheduledEndAt DateTime?
   checkInAt    DateTime?
   checkOutAt   DateTime?
 

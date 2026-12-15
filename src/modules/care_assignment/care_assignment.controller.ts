@@ -3,9 +3,11 @@ import { ZodError } from "zod";
 import { AuthRequest } from "../../@types";
 import { getCareAgentByUserId } from "../care_agent/care_agent.service";
 import * as service from "./care_assignment.service";
-import { CreateCareAssignmentSchema, UpdateCareAssignmentSchema } from "./types/care_assignment.dto";
-
-
+import {
+  CreateCareAssignmentSchema,
+  UpdateCareAssignmentSchema,
+} from "./types/care_assignment.dto";
+import { AppError } from "../../../lib/error/error";
 
 export const createCareAssignment = async (req: Request, res: Response) => {
   try {
@@ -36,7 +38,12 @@ export const createCareAssignment = async (req: Request, res: Response) => {
       });
     }
 
-
+    if (error instanceof AppError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
 
     console.error("CareAgent Assignment:", error);
 
@@ -50,16 +57,20 @@ export const createCareAssignment = async (req: Request, res: Response) => {
   }
 };
 
-
-
-export const getAssignmentByCareReceiver = async (req: AuthRequest, res: Response) => {
+export const getAssignmentByCareReceiver = async (
+  req: AuthRequest,
+  res: Response,
+) => {
   try {
     const user = req.user;
-    const careReceiverId =req.query.careReceiverId as string
-    const assignments = await service.getAssignmentByCareReceiver(user,careReceiverId);
+    const careReceiverId = req.query.careReceiverId as string;
+    const assignments = await service.getAssignmentByCareReceiver(
+      user,
+      careReceiverId,
+    );
     res.json(assignments);
   } catch (err: any) {
-    console.log(err)
+    console.log(err);
     res.status(500).json({ message: "Internal server error" });
   }
 };
@@ -88,21 +99,19 @@ export const updateCareAssignment = async (req: AuthRequest, res: Response) => {
      */
     const updateCareAssignment = await service.updateCareAssignment(
       assignmentId,
-      validatedData
+      validatedData,
     );
 
     /**
-   * 4. Success response
-   */
+     * 4. Success response
+     */
     return res.status(200).json({
       success: true,
       message: "Care Assignment updated successfully",
       data: updateCareAssignment,
     });
-
   } catch (error: any) {
-
-    console.log(error)
+    console.log(error);
     /**
      * 1. Zod validation errors
      */
@@ -114,11 +123,19 @@ export const updateCareAssignment = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    if (error instanceof AppError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     /**
      * 2. Not found errors
      */
     if (
-      typeof error.message === "string" && error.message.toLowerCase().includes("not found")
+      typeof error.message === "string" &&
+      error.message.toLowerCase().includes("not found")
     ) {
       return res.status(404).json({
         success: false,
@@ -134,14 +151,18 @@ export const updateCareAssignment = async (req: AuthRequest, res: Response) => {
       message: "Internal server error",
     });
   }
-}
+};
 
-export const deleteCareAssignmment = async (req: AuthRequest, res: Response) => {
-
+export const deleteCareAssignmment = async (
+  req: AuthRequest,
+  res: Response,
+) => {
   const careAssignmentId = req.params.id as string;
   try {
-    if (req.user?.role !== 'ADMIN') {
-      return res.status(403).json({ success: false, message: "Forbidden: Admin access required" });
+    if (req.user?.role !== "ADMIN") {
+      return res
+        .status(403)
+        .json({ success: false, message: "Forbidden: Admin access required" });
     }
 
     await service.deleteCareAssignmment(careAssignmentId);
